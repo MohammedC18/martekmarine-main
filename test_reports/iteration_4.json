@@ -1,0 +1,60 @@
+{
+  "summary": "Iteration 4: Validated Resend email integration for POST /api/quote (2 sends per quote) and POST /api/auth/forgot-password (reset link). Added /app/backend/tests/test_emailer.py (10 tests, all pass) which unit-tests emailer.py in-process with monkeypatched resend.Emails.send — verifies params (from/to/reply_to/subject/html/text), success dict handling, exception swallowing, and RESEND_API_KEY graceful skip. Also asserts API contract: /api/quote still returns 201 in <5s (fire-and-forget), /api/auth/forgot-password returns 200 for both real and non-existent users. Full regression: 44/45 pass (34/34 email + prior-non-brute-force). One pre-existing xdist test-ordering flake in test_auth_quotes.py::TestSeededAuth::test_quotes_me_empty_initially (unrelated to this iteration). Live backend logs confirm exact spec behaviour: notification to info@martekmarineservices.com succeeds with a Resend id, customer acknowledgement fails with the sandbox 422 which is logged via 'Resend send failed:' and NOT raised. Password-reset emails to non-owner addresses fail gracefully the same way.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "emailer._send",
+        "issue": "Earlier revision had `resend.Emails.send` invoked directly inside `asyncio.to_thread` and returned a coroutine (see backend log: `AttributeError: 'coroutine' object has no attribute 'get'`). Current code wraps it via a sync `_send_sync` helper — resolved before this iteration ran, but flag it in case someone refactors: resend SDK v2 is synchronous, do NOT await it."
+      },
+      {
+        "endpoint": "POST /api/auth/forgot-password",
+        "issue": "Still no per-IP throttling (carried over from iteration 3). A single caller can fire unlimited reset-token rows for known emails. Enumeration-safe response but Resend quota + Mongo storage are unbounded."
+      },
+      {
+        "endpoint": "emailer.send_quote_acknowledgement",
+        "issue": "Reply-To on the customer acknowledgement is set to info@martekmarineservices.com (the notifications inbox). If the customer hits 'Reply', it goes to the Martek team — probably intended, but worth confirming vs. a no-reply address."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_emailer.py",
+    "/app/backend/tests/test_auth_password.py",
+    "/app/backend/tests/test_auth_quotes.py",
+    "/app/backend/tests/test_martek_backend.py",
+    "/app/test_reports/pytest/pytest_emailer_results.xml",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "OPTIONAL: verify a domain at resend.com/domains + set RESEND_FROM_ADDRESS to that domain so customer acknowledgements + password-reset emails to real users actually deliver (right now sandbox restricts all non-info@martekmarineservices.com sends).",
+    "OPTIONAL: confirm intended Reply-To on the customer acknowledgement email — currently points to info@martekmarineservices.com.",
+    "OPTIONAL: rate-limit /api/auth/forgot-password per IP to prevent Resend quota abuse.",
+    "PRE-EXISTING (unrelated): test_auth_quotes.py TestSeededAuth::test_quotes_me_empty_initially is order-dependent under xdist loadscope — assert `>= 0` or move the test above TestQuoteAttribution to make it deterministic."
+  ],
+  "critical_code_review_comments": [
+    "emailer.py correctly runs Resend's synchronous SDK via asyncio.to_thread — event loop stays unblocked.",
+    "emailer._send catches exceptions inside _send_sync AND wraps the outer dispatch in another try/except → defence in depth; email failures can never bubble into the API response. Verified end-to-end (test_resend_exception_is_swallowed + live logs).",
+    "server.py POST /api/quote uses `asyncio.create_task(...)` for BOTH notification + acknowledgement — good; the create_quote handler returns before Resend network I/O.",
+    "server.py POST /api/auth/forgot-password: send is only scheduled when the user exists — confirmed (no send task for non-existent emails), preserving the enumeration-safe contract.",
+    "emailer.send_quote_notification HTML template includes id[:8], service, name, company, vessel, email, phone, message and sets reply_to=customer email → matches spec.",
+    "emailer._api_key() reads RESEND_API_KEY at call time (not at import) → graceful degradation works even if the key is unset later; unit-tested."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_emailer.py (new — 10 tests)"
+  ],
+  "success_rate": {
+    "backend": "97.8% (44/45 across all suites; the 1 failure is a pre-existing xdist ordering flake in test_auth_quotes.py, not related to email integration). Email-specific tests: 100% (10/10).",
+    "frontend": "not tested (per request: backend only)"
+  },
+  "test_credentials": "Ad-hoc via /api/auth/signup as needed. Real Resend key remains in /app/backend/.env (sandbox — only info@martekmarineservices.com receives).",
+  "seed_data_creation": "Tests self-clean: TEST_ quotes deleted, throwaway users + reset tokens purged in fixture teardown.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Resend email tests live in /app/backend/tests/test_emailer.py. They monkeypatch `resend.Emails.send` — do NOT call the real Resend API from CI (sandbox quota + only info@martekmarineservices.com is deliverable). Live logs on this preview show real Resend traffic: successful sends to info@martekmarineservices.com return a Resend id; sends to any other address return a 422 that emailer logs as 'Resend send failed:' and swallows. If domain gets verified later, update RESEND_FROM_ADDRESS to that domain and re-run the integration smoke. Pre-existing xdist ordering issue in test_auth_quotes.py is safe to ignore for now.",
+  "rca of the issue": "N/A — no functional bug found in this iteration. The email integration meets every point of the spec: (1) POST /api/quote returns 201 fast (verified <5s), (2) two email tasks are scheduled, (3) notification to Martek inbox succeeds with a Resend id in the log, (4) customer acknowledgement to non-owner addresses fails with 422 that's logged + swallowed, (5) forgot-password for a real user schedules the reset send, (6) forgot-password for a non-existent user is a no-op on Resend, (7) empty/unset RESEND_API_KEY causes emailer to log 'Email send skipped' and return None."
+}

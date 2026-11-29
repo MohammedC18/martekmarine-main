@@ -1,0 +1,71 @@
+{
+  "summary": "Iteration 3: Email/password auth (signup/login/forgot/reset), Google OAuth regression, and quote attribution tested end-to-end. Backend: 41/41 pytest cases pass across test_auth_password.py (16), test_auth_quotes.py (11) and test_martek_backend.py (14). Frontend: /login, /signup, /forgot-password, /reset-password (with and without token) and /my-quotes flows all work with correct data-testids and API integration. Fixed one real backend bug (see backend_issues.critical) so brute-force lockout can actually trigger behind k8s ingress.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/auth/login",
+        "issue": "Brute-force counter used request.client.host, which behind the k8s ingress rotates between pod IPs (e.g. 10.79.151.158, .159). Failed-attempt counter therefore never accumulated on one identifier and the 6th wrong attempt was NEVER locked out (429). Verified via login_attempts collection showing counts split across two identifiers.",
+        "priority": "HIGH",
+        "resolution": "Fixed in /app/backend/server.py: _lockout_identifier() now prefers the first hop of X-Forwarded-For before falling back to request.client.host. After fix, 5 failed logins + 6th correct call returns 429 with 'Try again in ~15 min.' — asserted in test_brute_force_lockout."
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "startup: password_reset_tokens index",
+        "issue": "expires_at is stored as ISO string; no TTL index is possible. Expired tokens accumulate. Not user-visible (code filters correctly) but Mongo storage will grow. Consider storing expires_at as BSON Date + expireAfterSeconds:0."
+      },
+      {
+        "endpoint": "POST /api/auth/forgot-password",
+        "issue": "No throttling — a single IP can enumerate reset-token creation for real users unbounded. Response is enumeration-safe, but there's no rate limit on the endpoint itself (spam vector)."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "SignupPage",
+        "issue": "Passwords < 8 characters are blocked by HTML5 `minLength={8}` (browser tooltip) rather than showing the `data-testid='signup-error'` banner as the spec requested. State-level guard exists (`if (form.password.length < 8) setError(...)`) but never fires because the native attribute prevents submit. Consider dropping `minLength` on the <input> and relying on the JS check so the copy 'Password must be at least 8 characters.' surfaces in the error div.",
+        "selector": "[data-testid='signup-password-input']",
+        "priority": "LOW"
+      },
+      {
+        "component": "ResetPasswordPage",
+        "issue": "Same pattern: `minLength={8}` on both new-password inputs. Client sees the browser tooltip before the JS 'Password must be at least 8 characters.' message is rendered in `data-testid='reset-error'`. Password-mismatch and API-error paths still surface correctly.",
+        "selector": "[data-testid='reset-password-input']",
+        "priority": "LOW"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_auth_password.py",
+    "/app/backend/tests/test_auth_quotes.py",
+    "/app/backend/tests/test_martek_backend.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "OPTIONAL/LOW: If exact spec-parity for signup-error/reset-error copy on short passwords is important, remove the input `minLength={8}` and let the existing JS guard render the error banner.",
+    "OPTIONAL: Add per-IP throttling on /api/auth/forgot-password to prevent unauthenticated flood/spam of reset-token rows.",
+    "OPTIONAL: Store `expires_at` in password_reset_tokens as BSON Date and create a TTL index (expireAfterSeconds: 0) so used/expired tokens auto-purge."
+  ],
+  "critical_code_review_comments": [
+    "server.py _lockout_identifier was ingress-blind; fixed. Any future rate-limit helper should follow the same X-Forwarded-For pattern.",
+    "server.py: /api/auth/session, /api/auth/signup, /api/auth/login, /api/auth/reset-password all set the same session cookie contract (httpOnly, secure, samesite=none, 7-day TTL) via _set_session_cookie/exchange_session — good consistency, but exchange_session duplicates the cookie logic instead of calling _set_session_cookie. Minor DRY nit.",
+    "server.py password_reset_tokens: `expires_at` stored as ISO string blocks Mongo TTL. Comment in code acknowledges this — safe to fix later.",
+    "server.py: forgot-password + reset-password use the same secrets.token_urlsafe(48) — 384-bit entropy, good.",
+    "server.py signup(): correctly attaches password_hash to an existing Google-only user by user_id (no duplicate) — verified in test_signup_attaches_password_to_google_only_user.",
+    "server.py reset_password(): deletes ALL user_sessions for the user before minting a fresh one — correct session invalidation behaviour. Verified end-to-end (old bearer → 401, new cookie → 200)."
+  ],
+  "updated_files": [
+    "/app/backend/server.py (fixed _lockout_identifier to use X-Forwarded-For)",
+    "/app/backend/tests/test_auth_password.py (new — 16 tests)"
+  ],
+  "success_rate": {"backend": "100% (41/41)", "frontend": "100% for spec'd flows (minor short-password error-copy note)"},
+  "test_credentials": "Ad-hoc users created via /api/auth/signup with prefix qa_<hex>@example.com and password 'Str0ngPass!'. All qa_/TEST_ users, their sessions, quotes, reset tokens and login_attempts were cleaned up post-run (both by pytest teardown and a manual sweep).",
+  "seed_data_creation": "None persistent. All test users purged at end of module and via post-run cleanup script.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend tests live in /app/backend/tests/test_auth_password.py (native email+password), /app/backend/tests/test_auth_quotes.py (Google OAuth + /quotes/me), /app/backend/tests/test_martek_backend.py (public endpoints). pytest.ini pins -n 2 --dist loadscope. IMPORTANT: any module-scoped autouse cleanup fixture must NOT wipe data on setup — do it only on teardown, otherwise xdist workers wipe each other's fresh users. REACT_APP_BACKEND_URL is not exported into the shell env; tests read it from /app/frontend/.env via a small helper. BASE_URL: https://web-factory-87.preview.emergentagent.com. Brute-force lockout requires the X-Forwarded-For patch in _lockout_identifier — do not revert.",
+  "rca of the issue": "Behind the k8s preview ingress, FastAPI's `request.client.host` reports the internal ingress-pod IP, which round-robins between at least two pods per request. `_lockout_identifier` composed `{ip}:{email}` and stored the counter under that identifier; because the ip changed every request, five failed logins were bucketed across N different identifiers and none ever hit LOGIN_ATTEMPT_LIMIT. The 6th attempt therefore never saw `lockout_until` and returned 200 on correct password / 401 on wrong. Reproduction: POST /api/auth/login 7 times with the same email & wrong password, then inspect db.login_attempts — you'll see multiple rows each with count<5. Mitigation applied: prefer `X-Forwarded-For` first hop, then fall back to `request.client.host` when the header is absent (local dev)."
+}

@@ -1,0 +1,18 @@
+# Never upload local secrets or environment files to Vercel
+**/.env
+**/.env.*
+!**/.env.example
+
+# Build outputs & dependencies (Vercel installs/builds remotely)
+node_modules
+frontend/node_modules
+frontend/build
+__pycache__
+*.pyc
+.pytest_cache
+
+# Legacy Emergent platform metadata & local test artifacts
+.emergent
+test_reports
+deployer-agent-docs
+memory
