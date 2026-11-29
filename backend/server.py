@@ -26,17 +26,24 @@ ROOT_DIR = Path(__file__).parent
 if not os.environ.get("VERCEL"):
     load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection (initialized lazily/safely so missing env vars return 503 JSON instead of crashing cold start)
+# MongoDB connection (initialized lazily/safely so missing/bad env vars return 503 JSON instead of crashing cold start)
 mongo_url = (os.environ.get('MONGO_URL') or '').strip()
 db_name = (os.environ.get('DB_NAME') or '').strip()
 client = None
 db = None
+_mongo_init_error: Optional[str] = None
 if mongo_url and db_name:
-    _mongo_kwargs = {}
-    if mongo_url.startswith("mongodb+srv://") or "tls=true" in mongo_url.lower() or "ssl=true" in mongo_url.lower():
-        _mongo_kwargs["tlsCAFile"] = certifi.where()
-    client = AsyncIOMotorClient(mongo_url, **_mongo_kwargs)
-    db = client[db_name]
+    try:
+        _mongo_kwargs = {
+            "serverSelectionTimeoutMS": 5000,
+            "connectTimeoutMS": 5000,
+        }
+        if mongo_url.startswith("mongodb+srv://") or "tls=true" in mongo_url.lower() or "ssl=true" in mongo_url.lower():
+            _mongo_kwargs["tlsCAFile"] = certifi.where()
+        client = AsyncIOMotorClient(mongo_url, **_mongo_kwargs)
+        db = client[db_name]
+    except Exception as exc:
+        _mongo_init_error = type(exc).__name__
 
 # Create the main app without a prefix
 app = FastAPI(title="Martek Marine Services API")
@@ -297,6 +304,11 @@ async def root():
 @api_router.get("/health")
 async def health():
     if db is None:
+        if _mongo_init_error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Database configuration error ({_mongo_init_error}). Check MONGO_URL format and URL-encode special characters in the password.",
+            )
         missing = [k for k in ("MONGO_URL", "DB_NAME") if not (os.environ.get(k) or "").strip()]
         raise HTTPException(
             status_code=503,
@@ -307,7 +319,7 @@ async def health():
         return {"status": "ok", "db": "connected"}
     except Exception as exc:
         logger.error(f"Healthcheck DB ping failed: {exc!r}")
-        raise HTTPException(status_code=503, detail="Database unavailable")
+        raise HTTPException(status_code=503, detail=f"Database unavailable ({type(exc).__name__})")
 
 
 @api_router.post("/status", response_model=StatusCheck)
@@ -707,7 +719,14 @@ async def _ensure_initialized() -> None:
 
 @app.middleware("http")
 async def ensure_ready_middleware(request: Request, call_next):
-    if db is None and request.url.path not in ("/api", "/api/", "/api/health"):
+    if request.url.path in ("/api", "/api/", "/api/health"):
+        return await call_next(request)
+    if db is None:
+        if _mongo_init_error:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": f"Database configuration error ({_mongo_init_error})"},
+            )
         missing = [k for k in ("MONGO_URL", "DB_NAME") if not (os.environ.get(k) or "").strip()]
         return JSONResponse(
             status_code=503,
