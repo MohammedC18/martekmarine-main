@@ -1,4 +1,5 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Cookie, Header, Depends
+from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -15,20 +16,27 @@ import httpx
 import asyncio
 import certifi
 
-import emailer
+try:
+    import emailer
+except ImportError:
+    from backend import emailer
 
 
 ROOT_DIR = Path(__file__).parent
 if not os.environ.get("VERCEL"):
     load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-_mongo_kwargs = {}
-if mongo_url.startswith("mongodb+srv://") or "tls=true" in mongo_url.lower() or "ssl=true" in mongo_url.lower():
-    _mongo_kwargs["tlsCAFile"] = certifi.where()
-client = AsyncIOMotorClient(mongo_url, **_mongo_kwargs)
-db = client[os.environ['DB_NAME']]
+# MongoDB connection (initialized lazily/safely so missing env vars return 503 JSON instead of crashing cold start)
+mongo_url = (os.environ.get('MONGO_URL') or '').strip()
+db_name = (os.environ.get('DB_NAME') or '').strip()
+client = None
+db = None
+if mongo_url and db_name:
+    _mongo_kwargs = {}
+    if mongo_url.startswith("mongodb+srv://") or "tls=true" in mongo_url.lower() or "ssl=true" in mongo_url.lower():
+        _mongo_kwargs["tlsCAFile"] = certifi.where()
+    client = AsyncIOMotorClient(mongo_url, **_mongo_kwargs)
+    db = client[db_name]
 
 # Create the main app without a prefix
 app = FastAPI(title="Martek Marine Services API")
@@ -288,6 +296,12 @@ async def root():
 
 @api_router.get("/health")
 async def health():
+    if db is None:
+        missing = [k for k in ("MONGO_URL", "DB_NAME") if not (os.environ.get(k) or "").strip()]
+        raise HTTPException(
+            status_code=503,
+            detail=f"Database not configured. Missing environment variable(s): {', '.join(missing) or 'MONGO_URL, DB_NAME'}",
+        )
     try:
         await db.command("ping")
         return {"status": "ok", "db": "connected"}
@@ -636,17 +650,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_init_lock = asyncio.Lock()
+_init_lock: Optional[asyncio.Lock] = None
 _initialized = False
 
 
 async def _ensure_initialized() -> None:
     """Create indexes and (optionally) seed the admin user once per worker/cold start."""
-    global _initialized
-    if _initialized:
+    global _initialized, _init_lock
+    if _initialized or db is None:
         return
+    if _init_lock is None:
+        _init_lock = asyncio.Lock()
     async with _init_lock:
-        if _initialized:
+        if _initialized or db is None:
             return
         try:
             await db.users.create_index("email", unique=True)
@@ -691,6 +707,14 @@ async def _ensure_initialized() -> None:
 
 @app.middleware("http")
 async def ensure_ready_middleware(request: Request, call_next):
+    if db is None and request.url.path not in ("/api", "/api/", "/api/health"):
+        missing = [k for k in ("MONGO_URL", "DB_NAME") if not (os.environ.get(k) or "").strip()]
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": f"Database not configured. Missing environment variable(s): {', '.join(missing) or 'MONGO_URL, DB_NAME'}"
+            },
+        )
     await _ensure_initialized()
     return await call_next(request)
 
@@ -702,4 +726,5 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
-    client.close()
+    if client is not None:
+        client.close()

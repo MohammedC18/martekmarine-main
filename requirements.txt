@@ -1,8 +1,9 @@
 # Runtime dependencies for Vercel Python Serverless Functions (api/index.py -> backend/server.py)
 fastapi==0.110.1
+uvicorn>=0.28.0
 python-dotenv>=1.0.1
-motor>=3.3.1,<4.0
-pymongo>=4.6.3,<5.0
+motor==3.7.1
+pymongo==4.10.1
 dnspython>=2.6.0
 certifi>=2024.0.0
 pydantic>=2.6.4
